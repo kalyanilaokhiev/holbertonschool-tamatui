@@ -155,11 +155,10 @@ def tui(stdscr: curses.window, sniffer: Sniffer) -> None:
             elif key == curses.KEY_DOWN and selected < len(packets) - 1:
                 selected += 1
 
-            # Calculate layout dimensions
-            height, width = curses.LINES, curses.COLS
-            list_width = int(width * 0.62)          # Left side: packet list
-            box_width = width - list_width - 1      # Right side: MAC detail box
-            visible_rows = height - 2               # Leave room for header/footer
+            height, width = stdscr.getmaxyx()
+            box_width = 24
+            list_width = width - box_width - 1
+            visible_rows = height - 2
 
             # Adjust scroll offset to keep selected item in view
             if selected < scroll:
@@ -185,7 +184,7 @@ def tui(stdscr: curses.window, sniffer: Sniffer) -> None:
                 stdscr.addnstr(row + 1, 0, line, list_width - 1)
 
             # Draw detail box on the right if a packet is selected
-            if packets and box_width > 24 and height > 12:
+            if packets and box_width >= 24 and height > 12:
                 pkt = packets[selected]
                 src_mac = pkt.src_mac or "No MAC address"
                 dst_mac = pkt.dst_mac or "No MAC address"
