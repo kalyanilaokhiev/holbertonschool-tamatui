@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Cross platform packet sniffer with TUI"""
+"""Packet sniffer with a terminal user interface (TUI).
+
+How the pieces fit together:
+  decode()   - turns a raw scapy packet into a simple PacketRecord
+  Sniffer    - captures packets in the background and puts records on a queue
+  tui.py     - reads the queue and draws the packets on screen (curses)
+
+Run with admin rights:  sudo python3 stinkypackets.py
+"""
 
 import argparse
 import curses
@@ -19,9 +27,13 @@ from tui import tui
 # dictionary of protocls
 protocols = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
 
-# automatically generates __init__ and __repr__ so don't have to write manually
+
+
+# dataclass writes __init__ and __repr__ for us
 @dataclass
 class PacketRecord:
+    """Simple summary of one captured packet."""
+
     # initialised required field that every packet has
     timestamp: float
     length: int
@@ -39,7 +51,7 @@ class PacketRecord:
 
 
 def decode(packet) -> PacketRecord:
-    """Function that translates scapy packets and grabs network layers"""
+    """Function that turns a scapy packet into a PacketRecord, layer by layer."""
     # create new PacketRecord with fields every packet had
     record = PacketRecord(
         timestamp=float(packet.time),
@@ -66,7 +78,6 @@ def decode(packet) -> PacketRecord:
         ip6 = packet[IPv6]
         record.src_ip, record.dst_ip = ip6.src, ip6.dst
         # look up IPv6 protocol name
-    elif packet.haslayer(ARP):
         record.protocol = protocols.get(ip6.nh, f"IPv6/{ip6.nh}")
     elif packet.haslayer(ARP):
         arp = packet[ARP]
@@ -79,7 +90,7 @@ def decode(packet) -> PacketRecord:
     if packet.haslayer(TCP):
         record.src_port, record.dst_port = packet[TCP].sport, packet[TCP].dport
     elif packet.haslayer(UDP):
-        recordsrc_port, record.dst_port = packet[UDP].sport, packet[UDP].dport
+        record.src_port, record.dst_port = packet[UDP].sport, packet[UDP].dport
     elif packet.haslayer(ICMP):
         record.protocol = "ICMP"
 
@@ -87,7 +98,7 @@ def decode(packet) -> PacketRecord:
 
 
 class Sniffer:
-    """Runs scapy in a background thread and adds records on a queue."""
+    """Runs scapy in a background thread and adds PacketRecords on a queue."""
 
     def __init__(self, iface: str, bpf_filter: str | None = None):
         self.iface = iface
@@ -97,10 +108,11 @@ class Sniffer:
             iface=iface,
             filter=bpf_filter,
             prn=self.process_packet,
-            store=False,  #dont store in memory
+            store=False,  # don't store in memory
         )
 
     def process_packet(self, packet) -> None:
+        """Decode one packet, number it and add it to the queue."""
         try:
             record = decode(packet)
             record.id = self._next_id
@@ -122,6 +134,7 @@ class Sniffer:
 
 # helpers
 def is_admin() -> bool:
+    """True if program has admin rights"""
     if hasattr(os, "geteuid"):  # Linux/macOS
         return os.geteuid() == 0
     try:  # Windows
@@ -139,6 +152,7 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    # uses scapy's default network iface
     sniffer = Sniffer(str(conf.iface))
     try:
         curses.wrapper(tui, sniffer)
