@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform packet sniffer using scapy (Linux, macOS, Windows).
-
-Layers: PacketRecord (data) -> decode() (scapy -> record) ->
-Sniffer (capture thread + queue) -> main loop.
-"""
+"""Cross platform packet sniffer with TUI"""
 
 import argparse
 import curses
@@ -18,14 +14,19 @@ from scapy.all import (
     ARP, ICMP, IP, TCP, UDP, AsyncSniffer, Ether, IPv6, conf, get_if_list,
 )
 
-IP_PROTOCOLS = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
+from tui import tui
 
+# dictionary of protocls
+protocols = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
 
-# data
+# automatically generates __init__ and __repr__ so don't have to write manually
 @dataclass
 class PacketRecord:
+    # initialised required field that every packet has
     timestamp: float
     length: int
+
+    # optional fields with defaults so missing layers don't crash
     src_mac: str | None = None
     dst_mac: str | None = None
     src_ip: str | None = None
@@ -37,45 +38,54 @@ class PacketRecord:
     id: int = 0
 
 
-# decode
-def decode(pkt) -> PacketRecord:
-    """Scapy pkt into PacketRecord."""
-    rec = PacketRecord(
-        timestamp=float(pkt.time),
-        length=len(pkt),
-        summary=pkt.summary(),
+def decode(packet) -> PacketRecord:
+    """Function that translates scapy packets and grabs network layers"""
+    # create new PacketRecord with fields every packet had
+    record = PacketRecord(
+        timestamp=float(packet.time),
+        length=len(packet),
+        summary=packet.summary(),
     )
 
-    # macOS loopback / VPN tunnels checker (no ethernet layer)
-    if pkt.haslayer(Ether):
-        rec.src_mac = pkt[Ether].src
-        rec.dst_mac = pkt[Ether].dst
+    # Layer 2: Ethernet
+    # physical interfaces (hardware): Ethernet layer holds MAC addr
+    # virtual interfaces (VPNs, loopback): don't have this layer, so check if Ether exists before getting addr
+    if packet.haslayer(Ether):
+        record.src_mac = packet[Ether].src
+        record.dst_mac = packet[Ether].dst
 
-    if pkt.haslayer(IP):
-        ip = pkt[IP]
-        rec.src_ip, rec.dst_ip = ip.src, ip.dst
-        rec.protocol = IP_PROTOCOLS.get(ip.proto, f"IP/{ip.proto}")
-    elif pkt.haslayer(IPv6):
-        ip6 = pkt[IPv6]
-        rec.src_ip, rec.dst_ip = ip6.src, ip6.dst
-        rec.protocol = IP_PROTOCOLS.get(ip6.nh, f"IPv6/{ip6.nh}")
-    elif pkt.haslayer(ARP):
-        arp = pkt[ARP]
-        rec.src_ip, rec.dst_ip = arp.psrc, arp.pdst
-        rec.protocol = "ARP"
+    # Layer 3: Network
+    # gets IP addresses and turns the protocol number into a name
+    if packet.haslayer(IP):
+        ip = packet[IP]
+        # grab IPv4 address
+        record.src_ip, record.dst_ip = ip.src, ip.dst
+        # convert protocol number into name from dict, fall back if number not in dict
+        record.protocol = protocols.get(ip.proto, f"IP/{ip.proto}")
+    elif packet.haslayer(IPv6):
+        ip6 = packet[IPv6]
+        record.src_ip, record.dst_ip = ip6.src, ip6.dst
+        # look up IPv6 protocol name
+    elif packet.haslayer(ARP):
+        record.protocol = protocols.get(ip6.nh, f"IPv6/{ip6.nh}")
+    elif packet.haslayer(ARP):
+        arp = packet[ARP]
+        record.src_ip, record.dst_ip = arp.psrc, arp.pdst
+        # ARP has no number, just label it ARP
+        record.protocol = "ARP"
 
-    # ports
-    if pkt.haslayer(TCP):
-        rec.src_port, rec.dst_port = pkt[TCP].sport, pkt[TCP].dport
-    elif pkt.haslayer(UDP):
-        rec.src_port, rec.dst_port = pkt[UDP].sport, pkt[UDP].dport
-    elif pkt.haslayer(ICMP):
-        rec.protocol = "ICMP"
+    # Layer 4: Transport
+    # grabs port numbers for TCP/UDP
+    if packet.haslayer(TCP):
+        record.src_port, record.dst_port = packet[TCP].sport, packet[TCP].dport
+    elif packet.haslayer(UDP):
+        recordsrc_port, record.dst_port = packet[UDP].sport, packet[UDP].dport
+    elif packet.haslayer(ICMP):
+        record.protocol = "ICMP"
 
-    return rec
+    return record
 
 
-# capture
 class Sniffer:
     """Runs scapy in a background thread and adds records on a queue."""
 
@@ -86,16 +96,16 @@ class Sniffer:
         self._sniffer = AsyncSniffer(
             iface=iface,
             filter=bpf_filter,
-            prn=self._on_packet,
+            prn=self.process_packet,
             store=False,  #dont store in memory
         )
 
-    def _on_packet(self, pkt) -> None:
+    def process_packet(self, packet) -> None:
         try:
-            rec = decode(pkt)
-            rec.id = self._next_id
+            record = decode(packet)
+            record.id = self._next_id
             self._next_id += 1
-            self.records.put(rec)
+            self.records.put(record)
         except Exception as exc:  #bad packet doesn't break it
             print(f"decode error: {exc}", file=sys.stderr)
 
@@ -119,102 +129,6 @@ def is_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
-
-
-def format_record(r: PacketRecord) -> str:
-    t = datetime.fromtimestamp(r.timestamp).strftime("%H:%M:%S")
-    src = r.src_ip or r.src_mac or "?"
-    dst = r.dst_ip or r.dst_mac or "?"
-    if r.src_port is not None:
-        src, dst = f"{src}:{r.src_port}", f"{dst}:{r.dst_port}"
-    return f"{r.id:>4} {t} {r.protocol:<6} {src:<18}->{dst:<18} {r.length:>4}B"
-
-
-# TUI
-def tui(stdscr: curses.window, sniffer: Sniffer) -> None:
-    curses.use_default_colors()
-    curses.curs_set(0)
-    stdscr.timeout(50)
-
-    packets: list[PacketRecord] = []
-    selected = 0
-    scroll = 0
-
-    sniffer.start()
-    try:
-        while True:
-            while not sniffer.records.empty():
-                packets.append(sniffer.records.get())
-
-            # Handle keyboard input
-            key = stdscr.getch()
-            if key in (ord("q"), ord("Q")):
-                break
-            elif key == curses.KEY_UP and selected > 0:
-                selected -= 1
-            elif key == curses.KEY_DOWN and selected < len(packets) - 1:
-                selected += 1
-
-            height, width = stdscr.getmaxyx()
-            box_width = 24
-            list_width = width - box_width - 1
-            visible_rows = height - 2
-
-            # Adjust scroll offset to keep selected item in view
-            if selected < scroll:
-                scroll = selected
-            elif selected >= scroll + visible_rows:
-                scroll = selected - visible_rows + 1
-
-            stdscr.erase()
-
-            # Draw header and footer
-            header = f" Packets: {len(packets)} | [up/down] select  [q] quit"
-            stdscr.addnstr(0, 0, header, width - 1, curses.A_BOLD)
-
-            # Draw packet list on the left
-            for row in range(visible_rows):
-                idx = scroll + row
-                if idx >= len(packets):
-                    break
-
-                # Use '>' marker and bold text for selection (no background fill)
-                prefix = "> " if idx == selected else "  "
-                line = prefix + format_record(packets[idx])
-                stdscr.addnstr(row + 1, 0, line, list_width - 1)
-
-            # Draw detail box on the right if a packet is selected
-            if packets and box_width >= 24 and height > 12:
-                pkt = packets[selected]
-                src_mac = pkt.src_mac or "No MAC address"
-                dst_mac = pkt.dst_mac or "No MAC address"
-
-                box_h = 11
-                box_y = max(2, (height - box_h) // 2)
-                inner_w = box_width - 4
-
-                # Build the lines of the box directly as strings
-                lines = [
-                    "┌" + "─" * (box_width - 2) + "┐",
-                    f"│ {'Input MAC:':<{inner_w}} │",
-                    f"│ {src_mac[:inner_w]:<{inner_w}} │",
-                    f"│ {'':<{inner_w}} │",
-                    f"│ {'|':<{inner_w}} │",
-                    f"│ {f'|[{pkt.protocol}]'[:inner_w]:<{inner_w}} │",
-                    f"│ {'v':<{inner_w}} │",
-                    f"│ {'':<{inner_w}} │",
-                    f"│ {'Output MAC:':<{inner_w}} │",
-                    f"│ {dst_mac[:inner_w]:<{inner_w}} │",
-                    "└" + "─" * (box_width - 2) + "┘",
-                ]
-
-                # Draw each line directly onto stdscr
-                for i, text in enumerate(lines):
-                    stdscr.addnstr(box_y + i, list_width, text, box_width)
-
-            stdscr.refresh()
-    finally:
-        sniffer.stop()
 
 # main
 def main() -> int:
